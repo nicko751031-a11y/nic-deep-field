@@ -1,0 +1,7 @@
+ARC 視覺候選預覽（非正式驗收版）
+基準：公開鏡像 main eaa88e5fe39a7e15bb1dda4a2508d943fcfff8b6
+加入：私有 PR #60（地球電影級開場）和 #61（自然化星空）
+不含：PR #62（地球 LOD GPU 黑屏防護，尚在驗收）及 PR #63（自動部署管線）
+可用 iPhone Safari 測試構圖、星點、開場；真機尚未驗收。
+科學資料與來源標示沿用正式主線，未更改。
+網址：https://nicko751031-a11y.github.io/nic-deep-field/preview/
