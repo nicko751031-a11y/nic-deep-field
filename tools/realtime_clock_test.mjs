@@ -12,7 +12,10 @@ const page = await (await browser.newContext({ viewport: { width: 1000, height: 
 const errs = []; page.on('pageerror', (e) => errs.push('pageerror ' + e.message)); page.on('console', (m) => { if (m.type() === 'error' && !/TUNNEL|Failed to load resource|favicon/.test(m.text())) errs.push(m.text().slice(0, 160)); });
 await page.goto(`${base}?quality=low`, { waitUntil: 'load' });
 await page.waitForFunction(() => document.getElementById('loading')?.classList.contains('done'), null, { timeout: 120000 });
-const clock = () => page.evaluate(() => ({ off: window.__ndf.engine.simTime - Date.now(), sim: window.__ndf.engine.simTime, rate: window.__ndf.engine.timeRate, fps: 0 }));
+// 偏移在引擎更新的當下記錄：CI 每幀可能要一兩秒，隨時讀 simTime − Date.now() 會把「距離上一幀多久」也算進去（曾量到 −1.97 秒）
+await page.evaluate(() => { const e = window.__ndf.engine, u = e.update.bind(e); e.update = (dt) => { const r = u(dt); window.__off = e.simTime - Date.now(); return r; }; });
+await page.waitForFunction(() => window.__off !== undefined, null, { timeout: 60000 });
+const clock = () => page.evaluate(() => ({ off: window.__off, sim: window.__ndf.engine.simTime, rate: window.__ndf.engine.timeRate, fps: 0 }));
 const setRate = (v) => page.evaluate((v) => { const el = document.getElementById('rate'); el.value = String(v); el.dispatchEvent(new Event('change', { bubbles: true })); }, v);
 // 1) 即時：6 秒內偏移變化 < 1 秒
 await setRate(1); await page.waitForTimeout(1000);

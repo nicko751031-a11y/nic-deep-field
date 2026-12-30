@@ -22,6 +22,7 @@ const browser = await chromium.launch({ args: ['--use-gl=angle', '--use-angle=sw
 const ctxOpts = mobile ? { ...devices['Pixel 7'], viewport: landscape ? { width: 915, height: 412 } : { width: 412, height: 915 }, hasTouch: true, isMobile: true } : { viewport: { width: 1400, height: 860 } };
 const context = await browser.newContext(ctxOpts);
 const page = await context.newPage();
+page.setDefaultTimeout(150000); // 軟體繪圖的 CI 機器每秒一兩幀，單張整頁截圖可能超過預設的 30 秒
 const errors = [];
 page.on('console', (m) => { if (m.type() === 'error' || m.type() === 'warning') errors.push(`[${m.type()}] ${m.text()}`); });
 page.on('pageerror', (e) => errors.push(`[pageerror] ${e.message}`));

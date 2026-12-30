@@ -36,6 +36,12 @@ export class EarthWeatherLayer {
   // 時間閘門由不成立→成立（例如按「回到現在」）時立即重驗一次，不受 10 分鐘節流；但兩次重驗至少間隔 5 秒，避免反覆切換倍率造成請求風暴
   update() {
     if (!this.enabled) return;
+    // 背景或非即時時先取消在途驗證，避免回到即時後舊請求偷偷恢復圖層。
+    if ((document.hidden || !this.timeValid) && this.state.status === 'loading') {
+      this.state.stop(); this.state.clear('unavailable', '暫停近即時圖層，等待可見且即時');
+      this.pendingForce = true;
+    }
+    if (!this.timeValid) { this.wasValid = false; this.state.tick(); } // 每幀都記下「曾經不成立」：下面每秒才檢查一次，短暫切換倍率時會漏掉，撤圖後要等 10 分鐘才恢復
     const now = performance.now(); if (now - this.lastTick < 1000) return; this.lastTick = now;
     this.state.tick();
     const valid = this.timeValid; const recovered = valid && !this.wasValid; this.wasValid = valid;
@@ -44,6 +50,7 @@ export class EarthWeatherLayer {
     else this._maybeRefresh(false);
   }
   _maybeRefresh(force) {
+    if (document.hidden || !this.timeValid) { if (force) this.pendingForce = true; return; }
     const now = Date.now(); const since = now - this.lastRefresh;
     if (!force && since < WEATHER_SOURCE.cadenceMs) return;
     if (force && this.state.status === 'loading') { this.pendingForce = true; return; } // 已在驗證中：記下，完成後再驗

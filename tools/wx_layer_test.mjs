@@ -62,11 +62,11 @@ await page.waitForFunction(() => window.__ndf.earthWx.state.status === 'ready', 
 s = await page.evaluate(() => ({ status: window.__ndf.earthWx.state.status, on: window.__ndf.engine.bodies.get('earth').mesh.material.uniforms.uWxOn.value, note: document.getElementById('wx-note')?.textContent, requests: window.__ndf.earthWx.requests }));
 ok(s.status === 'ready' && s.on === 1 && Date.now() - t0 < 8000, `按「回到現在」後 ${Math.round((Date.now() - t0) / 100) / 10} 秒內自動恢復：${s.status}，uWxOn=${s.on}，${s.note}`);
 // 反覆切換倍率 20 次：請求數受 5 秒節流，不形成風暴；最後回到即時仍為 ready
-const before = s.requests;
+const before = s.requests; const tw = Date.now();
 for (let i = 0; i < 20; i++) { await page.evaluate(() => { window.__ndf.engine.timeRate = 60; }); await page.waitForTimeout(60); await page.evaluate(() => { window.__ndf.engine.timeRate = 1; window.__ndf.engine.simTime = Date.now(); }); await page.waitForTimeout(60); }
 await page.waitForTimeout(4000);
 s = await page.evaluate(() => ({ status: window.__ndf.earthWx.state.status, requests: window.__ndf.earthWx.requests, on: window.__ndf.engine.bodies.get('earth').mesh.material.uniforms.uWxOn.value }));
-ok(s.requests - before <= 2, `反覆切換 20 次只多 ${s.requests - before} 次請求（${s.status}）`);
+{ const sec = (Date.now() - tw) / 1000, cap = Math.floor(sec / 5) + 1; ok(s.requests - before <= cap, `反覆切換 20 次（${sec.toFixed(1)} 秒）只多 ${s.requests - before} 次請求（5 秒節流上限 ${cap}；${s.status}）`); }
 await page.waitForFunction(() => window.__ndf.earthWx.state.status === 'ready', null, { timeout: 15000 }).catch(() => {});
 s = await page.evaluate(() => ({ status: window.__ndf.earthWx.state.status, on: window.__ndf.engine.bodies.get('earth').mesh.material.uniforms.uWxOn.value }));
 ok(s.status === 'ready' && s.on === 1, `切換結束回到即時後恢復：${s.status}，uWxOn=${s.on}`);

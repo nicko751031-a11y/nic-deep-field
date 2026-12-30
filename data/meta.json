@@ -44,12 +44,48 @@
   },
   "milkyway_diffuse": {
    "name": "瀰漫銀河層（由 NASA Tycho 全天圖影像處理取得）",
+   "url": "https://github.com/nasa/NASA-3D-Resources",
+   "license": "NASA 影像為公眾領域；影像處理由本專案進行",
+   "commit": "11ebb4ee",
    "source": "assets/textures/tycho_skymap_2880.jpg（NASA-3D-Resources，Tycho Star Map，公眾領域）",
    "tool": "tools/build_milkyway.py（中值濾波 7 px → 高斯模糊 6／16 px 各半 → 減底噪 1.5 → γ 0.75 → 色度大範圍模糊 → 增益 ×6 → 2048×1024 JPEG q92）",
    "classification": "實際觀測影像處理（非程序生成）；只呈現星點密度形成的銀河帶，亮度為顯示用增益，不代表真實輻射量",
    "sha256": "4e4b7ae741c9acb130be52b789211ad53245bf007e3bc6f77f47950cf124824d",
    "bytes": 122856,
    "built": "2026-10-28"
+  },
+  "moon_lroc": {
+   "name": "NASA SVS CGI Moon Kit 2019 — LRO LROC WAC 色彩拼接",
+   "url": "https://science.nasa.gov/svs/cgi-moon-kit/",
+   "license": "NASA 媒體使用規範；保留 NASA SVS／Ernie Wright、LROC、LOLA 署名，不表示 NASA 背書",
+   "usage_url": "https://www.nasa.gov/nasa-brand-center/images-and-media/",
+   "source_url": "https://assets.science.nasa.gov/content/dam/science/cds/svs/a000000/a004700/a004720/lroc_color_poles_4k.tif",
+   "source_sha256": "918649a7f8ed2f1329b2cd95bb0d25483befdcb60ae1a66db681a637cc21344f",
+   "source_size": [
+    4096,
+    2048
+   ],
+   "classification": "LRO 歷史觀測拼接與色彩處理，極區由低解析反照率補足；非即時、非高程",
+   "processing": "RGB TIFF → 4K WebP q80；2K Lanczos 降採樣 WebP q84。未放大插值；無翻轉。",
+   "files": [
+    {
+     "path": "assets/textures/moon_lroc_4096.webp",
+     "size": [
+      4096,
+      2048
+     ],
+     "sha256": "77b92a8a8411959d31bca034ad113bee06394a5f2e1c51fe2a8da05736e0bd20"
+    },
+    {
+     "path": "assets/textures/moon_lroc_2048.webp",
+     "size": [
+      2048,
+      1024
+     ],
+     "sha256": "0e759f6d7f67ba21d83e9c033233b5a6315085e9bacef20109a5c1b18af9c92a"
+    }
+   ],
+   "built": "2026-12-30"
   }
  },
  "notes": [

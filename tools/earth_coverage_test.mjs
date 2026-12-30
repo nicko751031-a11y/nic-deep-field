@@ -32,7 +32,7 @@ const maxHole = Math.max(...rows.map((r) => r.holeFraction || 0)); ok(maxHole < 
 ok(minRatio >= 0.98, `24 個方位最低覆蓋比值 ${minRatio.toFixed(3)}${worst ? `（高度 ${worst.alt} km，lat ${worst.lat}，lon ${worst.lon}，L${worst.level}）` : ''}`);
 const lv = rows.filter((r) => r.alt === 16594).map((r) => r.level); ok(lv.every((l) => l === lv[0]), `16,594 km 各方位層級一致（L${lv[0]}）`);
 await page.evaluate(() => window.__ndf.testPlaceOver(23.7, 121, 16594)); await page.waitForTimeout(1500);
-await page.screenshot({ path: '/tmp/claude-0/coverage-iphone-16594.png' });
+await page.screenshot({ path: '/tmp/claude-0/coverage-iphone-16594.png', timeout: 180000 });
 const scan = await page.evaluate(() => window.__ndf.engine.scanNonFinite(0.3)); ok(scan.bad === 0, `非有限值像素 ${scan.bad}`);
 console.log('shaderErrors', await page.evaluate(() => window.__ndf.engine.shaderErrors.length));
 ok(errs.length === 0, `console／page 錯誤 0${errs.length ? '：' + errs.join(' | ') : ''}`);

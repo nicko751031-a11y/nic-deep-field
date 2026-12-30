@@ -8,7 +8,7 @@ import { ObservePanel } from './observe.js';
 import { SpaceAudio } from './audio.js';
 import { EarthSurfaceView } from './earthview.js';
 import { EarthWeatherLayer } from './earthwx.js';
-import { C_KM_S, clamp } from './units.js';
+import { C_KM_S, clamp, fmtSpeed } from './units.js';
 import { BODY_BY_KEY } from './bodies.js';
 
 const $ = (id) => document.getElementById(id);
@@ -34,9 +34,11 @@ async function boot() {
   const quality = ['low', 'medium', 'high'].includes(params.get('quality')) ? params.get('quality') : detectQuality();
   // 安全模式：關閉後處理（Bloom／電影後製）、對數深度與鏡頭呼吸，像素比 1；用來判斷黑屏閃爍是否來自這些功能
   const safe = params.has('safe');
+  // 手動開關，瀏覽器無可靠 API 可偵測系統螢幕錄影。
+  const recording = params.get('record') === '1';
   let engine;
   // ?nolod=1 關閉地球分塊 LOD；?tiles=<路徑> 指定分塊目錄（測試用，例如 assets/textures/earth_tiles_synthetic）
-  try { engine = new Engine(canvas, { quality, logDepth: !params.has('nolog') && !safe, post: !safe, maxPixelRatio: safe ? 1 : undefined, earthLod: !params.has('nolod'), tilesPath: /^[\w./-]+$/.test(params.get('tiles') || '') ? params.get('tiles') : undefined }); }
+  try { engine = new Engine(canvas, { quality, recording, logDepth: !params.has('nolog') && !safe, post: !safe, maxPixelRatio: safe ? 1 : undefined, earthLod: !params.has('nolod'), tilesPath: /^[\w./-]+$/.test(params.get('tiles') || '') ? params.get('tiles') : undefined }); }
   catch (e) { lmsg.textContent = '無法建立 WebGL 環境。請改用支援 WebGL2 的瀏覽器（Chrome / Edge / Firefox / Safari 16+）。'; report(String(e.message || e)); return; }
 
   const catalog = new Catalog();
@@ -107,7 +109,7 @@ async function boot() {
     evs.forEach((ev) => window.addEventListener(ev, onGesture, { capture: true, passive: true }));
     startAudio(mode, { quiet: true, auto: true }).then((r) => { if (r?.ok) disarm(); });
   };
-  const observe = new ObservePanel($('observe'), engine, (iss) => { engine.earthMarker = iss; $('observe').classList.remove('open'); goToEarthMarker(iss); });
+  const observe = new ObservePanel($('observe'), engine, (iss) => { engine.earthMarker = iss; observe.close(); goToEarthMarker(iss); });
   const isTouch = controls.isTouchDevice();
   if (isTouch) { document.body.classList.add('touch'); setTimeout(() => ui.toast('左半邊拖曳＝移動 · 右半邊拖曳＝環視 · 雙指縮放＝靠近／拉遠', 7000), 6000); }
 
@@ -149,6 +151,7 @@ async function boot() {
     const dest = catalog.destination(entry, engine); if (!dest) return;
     currentEntry = entry;
     controls.stop(); controls.target = dest.target; engine.anchorKey = dest.target; engine.prevAnchorPos = null;
+    controls.setAutoSpeed(true); // 手動速度只對原本的場景尺度有意義（地球旁的 10 m/s 到了木星等於不動），換目的地一律回到自動
     const apply = () => {
       const needFrame = dest.frame.type !== 'solar' || engine.frame.type !== 'solar';
       if (needFrame) engine.setFrame(dest.frame);
@@ -188,19 +191,21 @@ async function boot() {
     };
     if (instant) { apply(); return; }
     jumping = true; controls.enabled = false;
-    await jumpFx(apply);
-    controls.enabled = true; jumping = false;
+    // 不論成功或失敗都要恢復操作：原本躍遷途中丟例外時 controls.enabled 永遠停在 false，之後所有鍵盤、滑鼠、觸控都沒有反應
+    try { await jumpFx(apply); }
+    catch (e) { console.error('躍遷失敗', e); if (errors.length < 8) report(`前往「${dest.label}」失敗：${e?.message || e}`); ui.toast('前往失敗，操作已恢復，請再試一次', 5000); }
+    finally { controls.enabled = true; jumping = false; }
   }
 
   // 躍遷：星光拉絲 → 淡入全黑 → 切換場景 → 由黑緩慢淡出
   function jumpFx(midFn) {
-    return new Promise((resolve) => {
+    return new Promise((resolve, reject) => {
       const t0 = performance.now(); let mid = false;
       const step = () => {
         const t = (performance.now() - t0) / 1000;
         fxLevel = t < 0.6 ? t / 0.6 : Math.max(0, 1 - (t - 0.6) / 0.5);
         fadeLevel = t < 0.3 ? 0 : t < 0.7 ? (t - 0.3) / 0.4 : t < 0.95 ? 1 : Math.max(0, 1 - (t - 0.95) / 1.5);
-        if (!mid && t >= 0.72) { mid = true; midFn(); }
+        if (!mid && t >= 0.72) { mid = true; try { midFn(); } catch (e) { fxLevel = 0; fadeLevel = 0; reject(e); return; } }
         if (t < 2.5) requestAnimationFrame(step); else { fxLevel = 0; fadeLevel = 0; resolve(); }
       };
       step();
@@ -360,6 +365,7 @@ async function boot() {
   $('b-auto').addEventListener('click', () => controls.setAutoSpeed(true));
   $('b-warp').addEventListener('click', () => { controls.autoSpeed = false; controls.speedLevel = 11; controls.manualSpeed = 1000 * C_KM_S; controls.onSpeedChange?.(); ui.toast('超光速巡航 ×1000 c（模擬效果，真實宇宙無法如此）'); });
   controls.onSpeedChange = () => { $('b-auto').classList.toggle('active', controls.autoSpeed); };
+  controls.onTooSlow = (v) => ui.toast(`目前是手動速度 ${fmtSpeed(v)}，在這裡幾乎看不出移動；按「自動」恢復`, 6000);
   $('rate').addEventListener('change', (e) => { engine.timeRate = parseFloat(e.target.value); });
   $('b-now').addEventListener('click', () => { engine.simTime = Date.now(); engine.timeRate = 1; $('rate').value = '1'; ui.toast('時間已回到現在'); });
   $('btn-hide').addEventListener('click', () => ui.setHidden(true));
@@ -367,7 +373,7 @@ async function boot() {
   $('btn-full').addEventListener('click', toggleFullscreen);
   $('btn-settings').addEventListener('click', () => { const open = $('settings').classList.toggle('open'); document.body.classList.toggle('settings-open', open); ui.fillCatalogInfo(catalog, engine); });
   $('tab-obs').addEventListener('click', () => { observe.build(); $('observe').classList.add('open'); controls.exitPointerLock(); });
-  $('tab-3d').addEventListener('click', () => $('observe').classList.remove('open'));
+  $('tab-3d').addEventListener('click', () => observe.close());
   // 觸控升降
   const tHold = (id, v) => { const b = $(id); b.addEventListener('touchstart', (e) => { e.preventDefault(); controls.vertical = v; }, { passive: false }); const off = () => { controls.vertical = 0; }; b.addEventListener('touchend', off); b.addEventListener('touchcancel', off); };
   tHold('t-up', 1); tHold('t-down', -1);
@@ -390,7 +396,7 @@ async function boot() {
     else ui.toast('此裝置不支援全螢幕 API；iOS 可用 Safari「加入主畫面」取得全螢幕體驗');
   }
   ui.buildSettings({
-    quality, safe, ...prefs,
+    quality, safe, recording, ...prefs,
     onCine: (v) => { prefs.cine = v; savePrefs(); applyPrefs(); },
     onBars: (v) => { prefs.bars = v; savePrefs(); applyPrefs(); },
     onBreath: (v) => { prefs.breath = v; savePrefs(); applyPrefs(); },
@@ -445,10 +451,14 @@ async function boot() {
 
   // 主迴圈
   let last = performance.now(); let frames = 0, fpsT = last, fps = 0, uiT = 0;
+  let worstMs = 0, slowFrames = 0;
+  const resetTiming = (now) => { frames = 0; fpsT = now; worstMs = 0; slowFrames = 0; engine.frameTiming = null; };
+  document.addEventListener('visibilitychange', () => { last = performance.now(); resetTiming(last); });
   function loop(now) {
     requestAnimationFrame(loop);
-    const dt = Math.min((now - last) / 1000, 0.1); last = now;
-    if ($('observe').classList.contains('open')) return; // 真實觀測分頁開啟時暫停渲染，省電
+    const rawMs = Math.max(0, now - last); const dt = Math.min(rawMs / 1000, 0.1); last = now;
+    if (document.hidden) earthWx.update(); // 隱藏時不渲染，但仍要依時間閘門撤下雲圖（不會發出請求）
+    if (document.hidden || $('observe').classList.contains('open')) { resetTiming(now); return; } // 真實觀測分頁開啟時暫停渲染，省電
     const nearest = engine.update(dt);
     controls.update(dt, nearest);
     engine.render();
@@ -460,10 +470,16 @@ async function boot() {
     }
     // 光速效果、開場淡入、眩光
     warp = controls.moving && controls.velocity.length() > 0.3 * C_KM_S;
-    const lvl = Math.max(fxLevel, warp ? clamp(Math.log10(controls.velocity.length() / (0.3 * C_KM_S)) * 0.25 + 0.25, 0.25, 0.8) : 0);
+    const lvl = Math.max(fxLevel, warp ? clamp(Math.log10(controls.velocity.length() / (0.3 * C_KM_S)) * 0.25 + 0.25, 0.25, engine.frame.type === 'dso' ? 0.35 : 0.8) : 0); // 星系／星雲的自動速度必定頂到上限，拉絲會蓋住目標，降為 0.35（GPT 視覺決策 2026-12-25）
     if (!jumping && fadeLevel > 0) fadeLevel = Math.max(0, 1 - (now - openT0) / 3200);
     drawFx(lvl, fadeLevel);
-    frames++; if (now - fpsT > 1000) { fps = frames; frames = 0; fpsT = now; }
+    // 低成本統計畫面實際間隔（不做同步 GPU readback），用於錄影 A/B 比較。
+    worstMs = Math.max(worstMs, rawMs); if (rawMs > 33.4) slowFrames++;
+    frames++; if (now - fpsT >= 1000) {
+      fps = Math.round(frames * 1000 / (now - fpsT));
+      engine.frameTiming = { fps, frames, maxFrameMs: Math.round(worstMs), over33ms: slowFrames, windowMs: Math.round(now - fpsT) };
+      frames = 0; fpsT = now; worstMs = 0; slowFrames = 0;
+    }
     uiT += dt;
     if (uiT > 0.12) {
       uiT = 0; idleTick();

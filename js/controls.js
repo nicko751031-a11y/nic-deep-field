@@ -3,7 +3,22 @@ import * as THREE from 'three';
 import { C_KM_S, clamp } from './units.js';
 
 const V3 = THREE.Vector3;
-export const SPEED_LEVELS = [0.01, 0.1, 1, 10, 100, 1000, 1e4, 1e5, C_KM_S, 10 * C_KM_S, 100 * C_KM_S, 1e3 * C_KM_S, 1e4 * C_KM_S, 1e5 * C_KM_S, 1e6 * C_KM_S, 1e7 * C_KM_S, 1e8 * C_KM_S];
+export const SPEED_LEVELS = [0.01, 0.1, 1, 10, 100, 1000, 1e4, 1e5, C_KM_S, 10 * C_KM_S, 100 * C_KM_S, 1e3 * C_KM_S, 1e4 * C_KM_S, 1e5 * C_KM_S, 1e6 * C_KM_S, 1e7 * C_KM_S, 1e8 * C_KM_S,
+  1e9 * C_KM_S, 1e10 * C_KM_S, 1e11 * C_KM_S, 1e12 * C_KM_S, 1e13 * C_KM_S]; // 最後五檔只給深空天體場景（星系、星雲直徑 10^14–10^18 km），其他場景上限仍是 1e8 c
+const LEVELS_NORMAL = 17;
+
+// 焦點是否正在「打字」。滑桿、核取方塊、下拉選單、按鈕不是打字，字母鍵仍應操作飛行
+//（原本所有 INPUT 都略過：在設定面板動過滑桿或核取方塊後，WASD 就沒有反應）。
+const NON_TEXT_INPUT = new Set(['range', 'checkbox', 'radio', 'button', 'submit', 'reset', 'color', 'file', 'image']);
+export function isTextEntry(el) {
+  if (!el || !el.tagName) return false;
+  if (el.isContentEditable || el.tagName === 'TEXTAREA') return true;
+  return el.tagName === 'INPUT' && !NON_TEXT_INPUT.has(el.type);
+}
+// 這些鍵在滑桿／核取方塊／下拉選單上有原生用途（鍵盤無障礙），留給元件
+const WIDGET_KEYS = new Set(['Space', 'Enter', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight']);
+// 遠端桌面與少數輸入法不提供 e.code，用 e.key 補回
+const codeOf = (e) => e.code || (/^[a-z]$/i.test(e.key || '') ? `Key${e.key.toUpperCase()}` : e.key === ' ' ? 'Space' : e.key || '');
 
 export class Controls {
   constructor(engine, canvas) {
@@ -38,20 +53,24 @@ export class Controls {
   _bind() {
     const c = this.canvas;
     window.addEventListener('keydown', (e) => {
-      if (e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA' || e.target.isContentEditable)) return;
-      this.keys.add(e.code);
-      if (['Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(e.code)) e.preventDefault();
-      if (e.code === 'KeyZ') this.changeSpeed(-1);
-      if (e.code === 'KeyX') this.changeSpeed(1);
-      if (e.code === 'Space') this.stop();
-      this.onKey?.(e.code);
+      const el = e.target, tag = el?.tagName, code = codeOf(e);
+      if (isTextEntry(el)) return;
+      if (e.metaKey) return; // macOS 的 ⌘ 組合鍵不會送出字母鍵的 keyup，記下來會卡鍵
+      if ((tag === 'INPUT' || tag === 'SELECT') && WIDGET_KEYS.has(code)) return;
+      if (tag === 'SELECT' && code.startsWith('Key')) e.preventDefault(); // 不讓下拉選單以字首跳選（焦點在「聲音」選單時按 A 會改掉音景）
+      this.keys.add(code);
+      if (['Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(code)) e.preventDefault();
+      if (code === 'KeyZ') this.changeSpeed(-1);
+      if (code === 'KeyX') this.changeSpeed(1);
+      if (code === 'Space') this.stop();
+      this.onKey?.(code);
     });
-    window.addEventListener('keyup', (e) => this.keys.delete(e.code));
+    window.addEventListener('keyup', (e) => this.keys.delete(codeOf(e)));
     window.addEventListener('blur', () => this.keys.clear());
     // 滑鼠：點擊畫布 → 指標鎖定；失敗時退回拖曳
     c.addEventListener('mousedown', (e) => {
       if (e.button !== 0) return;
-      this.dragging = true; this.lastMouse = { x: e.clientX, y: e.clientY };
+      this.releaseFocus(); this.dragging = true; this.lastMouse = { x: e.clientX, y: e.clientY };
     });
     window.addEventListener('mousemove', (e) => {
       if (this.pointerLocked) { this.lookDelta.x += e.movementX; this.lookDelta.y += e.movementY; return; }
@@ -60,7 +79,7 @@ export class Controls {
     window.addEventListener('mouseup', () => { this.dragging = false; });
     c.addEventListener('dblclick', () => { if (!this.isTouchDevice()) this.requestPointerLock(); });
     document.addEventListener('pointerlockchange', () => { this.pointerLocked = document.pointerLockElement === c; this.onPointerLock?.(this.pointerLocked); });
-    c.addEventListener('wheel', (e) => { e.preventDefault(); this.changeSpeed(e.deltaY < 0 ? 1 : -1); }, { passive: false });
+    c.addEventListener('wheel', (e) => { e.preventDefault(); this._wheel(e); }, { passive: false });
     c.addEventListener('contextmenu', (e) => e.preventDefault());
     // 觸控
     c.addEventListener('touchstart', (e) => this._touchStart(e), { passive: false });
@@ -69,12 +88,26 @@ export class Controls {
     c.addEventListener('touchcancel', (e) => this._touchEnd(e), { passive: false });
   }
 
+  // 滾輪調速：滑鼠滾輪一格換一檔。觸控板滑一次會送出數十個小位移事件（含慣性），逐事件換檔會瞬間掉到 10 m/s 而且持續到下一個目的地，
+  // 看起來就像 WASD 失效；改為累積滿 120 px 才換一檔，且兩次換檔至少間隔 0.15 秒。
+  _wheel(e) {
+    if (!e.deltaY) return;
+    const dir = e.deltaY < 0 ? 1 : -1;
+    if (e.deltaMode !== 0 || (Math.abs(e.deltaY) >= 50 && e.wheelDeltaY && Math.abs(e.wheelDeltaY) % 120 === 0)) { this._wheelAcc = 0; this.changeSpeed(dir); return; }
+    const now = performance.now();
+    if (now - (this._wheelT || 0) > 400 || Math.sign(this._wheelAcc || 0) === -Math.sign(e.deltaY)) this._wheelAcc = 0; // 停頓或反向：重新累積
+    this._wheelT = now; this._wheelAcc = (this._wheelAcc || 0) + e.deltaY;
+    if (Math.abs(this._wheelAcc) >= 120 && now - (this._wheelStep || 0) >= 150) { this._wheelStep = now; this._wheelAcc = 0; this.changeSpeed(dir); }
+  }
+  // 點畫布＝回到飛行：放掉搜尋欄等元件的焦點。觸控的 touchstart 會 preventDefault，瀏覽器不會自己移走焦點（iPad 外接鍵盤、手機虛擬鍵盤）
+  releaseFocus() { const a = document.activeElement; if (a && a !== document.body && typeof a.blur === 'function') a.blur(); }
+
   isTouchDevice() { return window.matchMedia('(pointer: coarse)').matches || 'ontouchstart' in window; }
   requestPointerLock() { try { this.canvas.requestPointerLock?.(); } catch (e) { /* 不支援則用拖曳 */ } }
   exitPointerLock() { if (document.pointerLockElement) document.exitPointerLock(); }
 
   _touchStart(e) {
-    e.preventDefault();
+    e.preventDefault(); this.releaseFocus();
     for (const t of e.changedTouches) {
       const leftHalf = t.clientX < window.innerWidth * 0.45;
       if (leftHalf && !this.touch.move) this.touch.move = { id: t.identifier, x0: t.clientX, y0: t.clientY, x: t.clientX, y: t.clientY };
@@ -115,8 +148,9 @@ export class Controls {
   }
 
   changeSpeed(dir) {
-    if (this.autoSpeed) { this.autoSpeed = false; this.speedLevel = SPEED_LEVELS.findIndex((s) => s >= this.currentSpeed); if (this.speedLevel < 0) this.speedLevel = SPEED_LEVELS.length - 1; }
-    this.speedLevel = clamp(this.speedLevel + dir, 0, SPEED_LEVELS.length - 1);
+    const top = (this.engine.frame.type === 'dso' ? SPEED_LEVELS.length : LEVELS_NORMAL) - 1;
+    if (this.autoSpeed) { this.autoSpeed = false; this.speedLevel = SPEED_LEVELS.findIndex((s) => s >= this.currentSpeed); if (this.speedLevel < 0) this.speedLevel = top; }
+    this.speedLevel = clamp(this.speedLevel + dir, 0, top);
     this.manualSpeed = SPEED_LEVELS[this.speedLevel];
     this.onSpeedChange?.();
   }
@@ -158,12 +192,21 @@ export class Controls {
     const hasInput = mv.lengthSq() > 1e-6;
     if (hasInput) { if (mv.length() > 1) mv.normalize(); this.orbit = null; this.onUserMove?.(); }
     // ---- 自動速度：依到最近天體邊界的距離；按住 Shift（光速）時至少 1 c
-    const distB = nearest ? Math.max(nearest.distToBoundary, 0) : 1e9;
-    const auto = clamp(distB * 0.35, 0.3, 3e12);
+    // 深空天體沒有可碰撞的邊界（nearest＝null），原本固定用 1e9 km 推算速度，在 10^18 km 大小的星系旁等於不動；改用到天體中心的距離
+    //（下限為半徑的 5%，才能穿過中心），上限也放寬到該尺度。
+    const dso = eng.frame.type === 'dso' ? this._focusInfo(null) : null;
+    const distB = nearest ? Math.max(nearest.distToBoundary, 0) : dso ? Math.max(dso.rel.length(), dso.bound * 0.05) : 1e9;
+    const auto = clamp(distB * 0.35, 0.3, dso ? 1e13 * C_KM_S : 3e12);
     this.boost = hasInput && (this.keys.has('ShiftLeft') || this.keys.has('ShiftRight'));
     let targetSpeed = this.autoSpeed ? auto : this.manualSpeed;
     if (this.boost) targetSpeed = Math.max(targetSpeed, C_KM_S);
     this.currentSpeed = targetSpeed;
+    // 手動速度遠低於場景尺度時，按著方向鍵看起來就像不能動：0.8 秒後提示一次（10 秒內不重複）
+    if (!hasInput) this._slowT = 0;
+    else if (!this.autoSpeed && !this.boost && targetSpeed < auto * 1e-3) {
+      this._slowT = (this._slowT || 0) + dt;
+      if (this._slowT > 0.8 && performance.now() - (this._slowAt ?? -1e9) > 10000) { this._slowAt = performance.now(); this.onTooSlow?.(targetSpeed); }
+    }
     const desired = mv.applyQuaternion(q).multiplyScalar(targetSpeed);
     // 慣性：有輸入時加速、無輸入時緩慢減速（像推進器關閉後仍漂浮，但為了可用性加入阻尼）
     const k = hasInput ? 1 - Math.exp(-dt * 4) : 1 - Math.exp(-dt * 2.5);

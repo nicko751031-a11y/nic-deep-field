@@ -14,6 +14,24 @@ export const SAFE_GLSL = /* glsl */`
   float sqr(float x) { return x * x; }
 `;
 
+// 等距圓柱全天圖的取樣座標與導數（天空與黑洞著色器共用）。
+// 經度在 ±180° 由 u=1 跳回 u=0：RepeatWrapping 讓取樣「位置」正確，但 GPU 以相鄰像素的 uv 差選 mipmap，跨越處的差值約為 1（整張圖寬），
+// 會選到最小的 mip（全天平均色），在 RA 12h 子午線畫出一條 1–2 px 的細線。這裡把導數減去最近的整數再交給 textureGrad，
+// 取樣位置不變，只有接縫處的 mip 選擇被修正。導數必須在分支之外計算（分支內的 dFdx 未定義）。
+export const EQUIRECT_GLSL = /* glsl */`
+  const float OBL = 0.40909;  // 黃赤交角 23.4393°
+  // 世界(three) 方向 → 黃道（x=x, y_ecl=-z_three, z_ecl=y_three）→ 赤道 → uv（u=0.5 為 RA 0h、v=0 為北天極）
+  vec2 skyUv(vec3 d) {
+    vec3 e = vec3(d.x, -d.z, d.y);
+    vec3 q = vec3(e.x, cos(OBL) * e.y - sin(OBL) * e.z, sin(OBL) * e.y + cos(OBL) * e.z);
+    // 正對天極時 atan(0, 0) 未定義（部分行動 GPU 回傳 NaN）
+    float ra = abs(q.x) + abs(q.y) > 1e-9 ? atan(q.y, q.x) : 0.0;
+    float dec = asin(clamp(q.z, -1.0, 1.0));
+    return vec2(0.5 + ra / 6.2831853, 0.5 - dec / 3.1415927);
+  }
+  vec2 wrapGrad(vec2 g) { return vec2(g.x - floor(g.x + 0.5), g.y); }
+`;
+
 export const PLANET_VERT = /* glsl */`
   varying vec3 vWorldPos;   // 相對相機（浮動原點）
   varying vec3 vNormal;
@@ -28,7 +46,8 @@ export const PLANET_VERT = /* glsl */`
     vObjPos = position;
     vec4 wp = modelMatrix * vec4(position, 1.0);
     vWorldPos = wp.xyz;
-    vNormal = normalize(mat3(modelMatrix) * normal);
+    // 橢球縮放（木星、土星等）：逆轉置法線矩陣，再由視圖旋轉轉回世界座標。
+    vNormal = normalize(transpose(mat3(viewMatrix)) * (normalMatrix * normal));
     vec3 pn = normalize(position);
     vec3 tangentRaw = vec3(-pn.z, 0.0, pn.x);
     // 球面兩極的切線長度趨近零；避免 normalize(0) 在部分行動 GPU 產生 NaN 與三角形破圖。
@@ -87,10 +106,16 @@ export const PLANET_FRAG = /* glsl */`
     vec3 v = normalize(-vWorldPos);
     vec3 albedo = uHasMap > 0.5 ? texture2D(uMap, vUv).rgb : uColor;
     albedo = mix(albedo, vec3(dot(albedo, vec3(0.299, 0.587, 0.114))), uDesat);
-    // 近距離程序細節：只調變亮度（標示為程序細節，非真實地形）
+    // 岩質程序細節：未解析的頻率漸退，避免運鏡時噪聲閃爍；氣態不套用岩粒。
+    vec3 objN = safeNormalize(vObjPos);
+    float footprint = max(length(dFdx(objN)), length(dFdy(objN)));
+    float detailA = 1.0 - smoothstep(0.35, 0.85, footprint * 900.0);
+    float detailB = 1.0 - smoothstep(0.35, 0.85, footprint * 3500.0);
     if (uDetail > 0.0) {
-      float d = noise3(normalize(vObjPos) * 900.0) * 0.5 + noise3(normalize(vObjPos) * 3500.0) * 0.5;
-      albedo *= 1.0 + (d - 0.5) * uDetail;
+      float d = 0.0;
+      if (detailA > 0.0) d += (noise3(objN * 900.0) - 0.5) * detailA * 0.5;
+      if (detailB > 0.0) d += (noise3(objN * 3500.0) - 0.5) * detailB * 0.5;
+      albedo *= 1.0 + d * uDetail;
     }
     float ndl = dot(n, uSunDir);
     // 夜側幾乎不補光（太空中沒有環境光；0.02 的補光會讓夜側灰掉、像遊戲）
@@ -197,7 +222,7 @@ export const EARTH_FRAG = /* glsl */`
   }
 `;
 
-// 大氣殼：以弦長近似的單次散射（FrontSide、加法混合）
+// 大氣殼：以弦長近似的單次散射（預乘混合：加上散射光、減去被吸收的背景光）。鏡頭在殼外畫正面、在殼內（低空）畫背面，由 engine._updateSolar 切換
 export const ATMO_VERT = /* glsl */`
   varying vec3 vWorldPos;
   #include <common>
@@ -215,13 +240,16 @@ export const ATMO_FRAG = /* glsl */`
   #include <logdepthbuf_pars_fragment>
   varying vec3 vWorldPos;
   uniform vec3 uCenter;        // 相對相機
-  uniform float uRp, uRa;      // 行星半徑、大氣外緣半徑（渲染單位）
+  uniform float uRp, uR, uRa;  // 地表網格內接半徑、標稱半徑、大氣外緣半徑（渲染單位）
   uniform vec3 uSunDir; uniform vec3 uColor; uniform float uDensity; uniform float uSunIntensity;
+  uniform vec3 uAxis; uniform float uStretch; // 自轉軸與 1/(1−扁率)：沿軸拉伸後橢球變正球，下面的交點公式才對得上地表網格
+  vec3 toSphere(vec3 p) { return p + uAxis * (dot(p, uAxis) * (uStretch - 1.0)); }
   void main() {
     #include <logdepthbuf_fragment>
     vec3 ro = vec3(0.0);
-    vec3 rd = normalize(vWorldPos);
-    vec3 oc = ro - uCenter;
+    vec3 rd = normalize(toSphere(normalize(vWorldPos)));
+    vec3 center = toSphere(uCenter);
+    vec3 oc = ro - center;
     float b = dot(oc, rd);
     float c = dot(oc, oc) - uRa * uRa;
     float disc = b * b - c;
@@ -229,14 +257,17 @@ export const ATMO_FRAG = /* glsl */`
     float sq = sqrt(disc);
     float t0 = -b - sq, t1 = -b + sq;
     t0 = max(t0, 0.0);
-    // 被行星本體遮住的部分
-    float cp = dot(oc, oc) - uRp * uRp;
-    float dp = b * b - cp;
-    if (dp > 0.0) { float tp = -b - sqrt(dp); if (tp > 0.0) t1 = min(t1, tp); }
+    // 被行星本體遮住的部分。視線最近點半徑 p：p < uRp 打到地面，只留前半段；p > uR 完全通過；
+    // 中間是「多邊形網格可能有、可能沒有蓋到」的窄帶（遠看不到半個像素），由前半段平滑過渡到全段，地平線才不會出現亮點或黑點連成的線
+    float p = sqrt(max(dot(oc, oc) - b * b, 0.0));
+    if (b < 0.0 && p < uR) {
+      float tp = -b - sqrt(max(uRp * uRp - p * p, 0.0));
+      t1 = mix(min(t1, max(tp, 0.0)), t1, smoothstep(uRp, uR, p));
+    }
     float chord = max(t1 - t0, 0.0);
     // 沿線取中點估計光照與高度
     vec3 mid = ro + rd * (0.5 * (t0 + t1));
-    vec3 rel = mid - uCenter;
+    vec3 rel = mid - center;
     float h = (length(rel) - uRp) / (uRa - uRp);
     vec3 nrm = normalize(rel);
     float lit = smoothstep(-0.35, 0.25, dot(nrm, uSunDir));
@@ -249,7 +280,9 @@ export const ATMO_FRAG = /* glsl */`
     // 晨昏線附近偏紅（短波被散射掉）
     float ndl = dot(nrm, uSunDir);
     col = mix(col, col * vec3(1.6, 0.8, 0.45), exp(-sqr(ndl / 0.18)) * 0.7); // 夜側 ndl < 0：同 EARTH_FRAG，不可用 pow(負數, 2.0)
-    gl_FragColor = vec4(safeColor(col), 1.0);
+    // 消光：大氣很厚的地方（地平線）背後的光大半到不了鏡頭。只加不減時，地表最外緣一列像素會比兩側都亮，連成一條虛線；
+    // 只在 od > 0.5 且受光處生效，盤面中央（od 約 0.05）與夜側維持原樣
+    gl_FragColor = vec4(safeColor(col), od * smoothstep(0.5, 0.95, od) * lit);
   }
 `;
 
@@ -349,7 +382,7 @@ export const STAR_VERT = /* glsl */`
   void main() {
     float flux = pow(10.0, -0.4 * (aMag - 1.0)) * uExposure;  // 1 等星 = 1
     // 真實觀感：亮星看起來更大（光暈），暗星只剩 1 像素
-    float size = clamp(1.2 + 1.9 * log2(1.0 + flux * 2.0), 1.0, 14.0) * uSizeScale;
+    float size = clamp(1.05 + 1.35 * log2(1.0 + flux * 2.0), 1.0, 8.0) * uSizeScale; // 控制亮星視角尺寸，避免塑膠感的大光球
     // 亮度用感知曲線（通量^0.45）：線性通量會讓 6 等星 alpha≈0.01、8 等星被捨棄，4 萬顆星只剩幾百顆看得見；
     // 感知曲線下 8 等星是極暗的一點、6 等星明顯可見、1 等以上飽和（接近長曝光照片／暗適應的眼睛）
     vAlpha = clamp(pow(max(flux, 0.0), 0.45), 0.0, 1.0);
@@ -371,10 +404,10 @@ export const STAR_FRAG = /* glsl */`
     vec2 d = gl_PointCoord - 0.5;
     float r = length(d) * 2.0;
     float core = exp(-r * r * 9.0);
-    float halo = exp(-r * 2.6) * 0.35;
+    float halo = exp(-r * 4.2) * 0.13; // 保留亮星的柔和擴散，但不把每顆星畫成發光貼紙
     float a = (core + halo) * vAlpha;
     if (a < 0.004) discard;
-    gl_FragColor = vec4(safeColor(mix(vColor, vec3(1.0), core * 0.6) * a), clamp(a, 0.0, 1.0));
+    gl_FragColor = vec4(safeColor(mix(vColor, vec3(1.0), core * 0.28) * a), clamp(a, 0.0, 1.0)); // 保留恆星色溫，不讓星點全部白化
   }
 `;
 
@@ -397,19 +430,13 @@ export const SKY_FRAG = /* glsl */`
   uniform sampler2D uSky; uniform float uIntensity;
   // 瀰漫銀河層：由 Tycho 全天圖中值濾波取出的星點密度帶（tools/build_milkyway.py，增益 ×6 已烘入貼圖，這裡除回）
   uniform sampler2D uMilky; uniform float uMilkyIntensity;
-  const float OBL = 0.40909;  // 23.4393°
+  ${EQUIRECT_GLSL}
   const float MILKY_GAIN = 6.0;
   void main() {
-    vec3 d = normalize(vDir);
-    // 世界(three) → 黃道：x=x, y_ecl=-z_three, z_ecl=y_three
-    vec3 e = vec3(d.x, -d.z, d.y);
-    // 黃道 → 赤道
-    vec3 q = vec3(e.x, cos(OBL) * e.y - sin(OBL) * e.z, sin(OBL) * e.y + cos(OBL) * e.z);
-    float ra = atan(q.y, q.x);            // -π..π
-    float dec = asin(clamp(q.z, -1.0, 1.0));
-    vec2 uv = vec2(0.5 + ra / 6.2831853, 0.5 - dec / 3.1415927);
-    vec3 col = texture2D(uSky, uv).rgb * uIntensity;
-    col += texture2D(uMilky, uv).rgb * (uMilkyIntensity / MILKY_GAIN);
+    vec2 uv = skyUv(normalize(vDir));
+    vec2 gx = wrapGrad(dFdx(uv)), gy = wrapGrad(dFdy(uv)); // 經度 ±180° 接縫：見 EQUIRECT_GLSL
+    vec3 col = textureGrad(uSky, uv, gx, gy).rgb * uIntensity;
+    col += textureGrad(uMilky, uv, gx, gy).rgb * (uMilkyIntensity / MILKY_GAIN);
     gl_FragColor = vec4(safeColor(col), 1.0);
   }
 `;
@@ -423,20 +450,21 @@ export const BH_FRAG = /* glsl */`
   uniform sampler2D uSky; uniform float uSkyIntensity;
   uniform float uDiskInner, uDiskOuter; uniform float uTime; uniform float uSteps; uniform float uDiskOn;
   uniform vec3 uDiskNormal;    // 吸積盤法線（世界座標）
-  const float OBL = 0.40909;
-  vec3 skyColor(vec3 d) {
-    vec3 e = vec3(d.x, -d.z, d.y);
-    vec3 q = vec3(e.x, cos(OBL) * e.y - sin(OBL) * e.z, sin(OBL) * e.y + cos(OBL) * e.z);
-    float ra = atan(q.y, q.x); float dec = asin(clamp(q.z, -1.0, 1.0));
-    return texture2D(uSky, vec2(0.5 + ra / 6.2831853, 0.5 - dec / 3.1415927)).rgb * uSkyIntensity;
-  }
+  ${EQUIRECT_GLSL}
   float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
-  float noise2(vec2 x) { vec2 i = floor(x), f = fract(x); f = f * f * (3.0 - 2.0 * f);
-    return mix(mix(hash(i), hash(i + vec2(1,0)), f.x), mix(hash(i + vec2(0,1)), hash(i + vec2(1,1)), f.x), f.y); }
+  // x 方向以 per（整數）為週期的值雜訊：方位角繞一圈 x 剛好增加 per，格點取同餘後首尾相接。
+  // 格點先加 0.5 再除，避免行動 GPU 的除法誤差讓 per 的整數倍落到錯的一側。
+  float noise2(vec2 x, float per) {
+    vec2 i = floor(x), f = fract(x); f = f * f * (3.0 - 2.0 * f);
+    float x0 = i.x - per * floor((i.x + 0.5) / per), x1 = i.x + 1.0 - per * floor((i.x + 1.5) / per);
+    return mix(mix(hash(vec2(x0, i.y)), hash(vec2(x1, i.y)), f.x), mix(hash(vec2(x0, i.y + 1.0)), hash(vec2(x1, i.y + 1.0)), f.x), f.y);
+  }
   const float DISK_T = 12.0;   // flow-map 相位重置週期（秒）
+  // 方位角頻率必須讓一圈剛好是整數格（9／25／57 格）。原本用 ang×1.5／4／9（一圈 9.42／25.13／56.55 格）不是週期函數，
+  // atan 在 φ = ±π 跳變時兩側取到不同的格點，盤面左側（預設視角的 −X 方向）出現一條徑向硬切線（負責人 2026-12-25 回報）。
   float diskNoise(float phi, float r, float t) {
-    float ang = phi - t * 0.6 * pow(max(r, 1e-3), -1.5) * 8.0;
-    return noise2(vec2(ang * 1.5, r * 1.6)) * 0.55 + noise2(vec2(ang * 4.0, r * 4.0)) * 0.3 + noise2(vec2(ang * 9.0, r * 9.0)) * 0.15;
+    float turn = (phi - t * 0.6 * pow(max(r, 1e-3), -1.5) * 8.0) / 6.2831853; // 圈數
+    return noise2(vec2(turn * 9.0, r * 1.6), 9.0) * 0.55 + noise2(vec2(turn * 25.0, r * 4.0), 25.0) * 0.3 + noise2(vec2(turn * 57.0, r * 9.0), 57.0) * 0.15;
   }
   // 吸積盤顏色（藝術化：溫度隨半徑下降，內緣偏白藍、外緣偏橘紅）＋ 近似都卜勒射束與重力紅移
   vec4 diskSample(vec3 p, vec3 rayDir) {
@@ -468,9 +496,9 @@ export const BH_FRAG = /* glsl */`
     // 發光量進高動態範圍（×3.2）：接近側的 Doppler 增亮會超過 1 進 Bloom，色調映射把它滾降成白熱；遠離側暗紅
     return vec4(col * emis * min(boost, 3.0) * 1.3, alpha); // 1.3：接近側白熱但不整片過曝；事件視界的黑由 Bloom 強度（engine 0.4）保護
   }
-  void main() {
-    vec3 ro = uCamPos;
-    vec3 rd = normalize(vDir);
+  const int MAX_ORDER = 2;   // 直接影像與繞過黑洞的第二階影像（上下拱起的盤面與主光環）
+  // 追一條光線：回傳盤面累積的光、剩餘穿透率（被捕獲或沒逃出來＝0）與逃逸方向（未正規化）
+  vec3 trace(vec3 ro, vec3 rd, out float skyTrans, out vec3 lastDir) {
     // 軌道平面基底
     vec3 er = normalize(ro);
     float r0 = length(ro);
@@ -483,12 +511,12 @@ export const BH_FRAG = /* glsl */`
     // 對於以 φ 為參數的軌道，r dφ/ds = sinA, dr/ds = cosA → dr/dφ = r cosA / sinA → u' = -cosA/(r sinA) * ...
     float du = -cosA / max(sinA, 1e-4) * u;
     vec3 col = vec3(0.0); float trans = 1.0;
-    vec3 prevP = ro;
+    vec3 prevP = ro; int order = 0;
     bool captured = false;
     int STEPS = int(uSteps);
     // 逃逸方向用軌道切線 dp/dφ = r'·(er cosφ + ephi sinφ) + r·(−er sinφ + ephi cosφ)，r' = −u'/u²（每步更新，取最後一個有效值）。
     // 之前用「最後兩點差」且固定 0.05 的 φ 偏移，與實際步長不一致，遠處星點被沿徑向拉成細線（GPT 審查 PR #48 提到的拉絲）。
-    vec3 lastDir = rd;
+    lastDir = rd;
     bool escaped = false;
     // cos φ／sin φ 用旋轉遞推（每步 φ += h，h ≤ 0.07 用小角近似，再正規化），不每步呼叫三角函數；逃逸方向只在迴圈外正規化一次
     float cphi = 1.0, sphi = 0.0;
@@ -507,7 +535,7 @@ export const BH_FRAG = /* glsl */`
       float k4u = d4,                 k4du = -u4 + 1.5 * u4 * u4;
       u += h * (k1u + 2.0 * k2u + 2.0 * k3u + k4u) / 6.0; du += h * (k1du + 2.0 * k2du + 2.0 * k3du + k4du) / 6.0;
       { float ch = 1.0 - 0.5 * h * h, sh = h * (1.0 - h * h / 6.0); float c2 = cphi * ch - sphi * sh, s2 = sphi * ch + cphi * sh; float nrm = inversesqrt(c2 * c2 + s2 * s2); cphi = c2 * nrm; sphi = s2 * nrm; }
-      if (u > 1.0) { captured = true; break; }         // 掉入事件視界
+      bool fell = u > 1.0;                              // 掉入事件視界；先算完這一步有沒有穿過盤面再結束（正對中心的光線一步就到視界，否則會漏掉前方的盤面）
       if (u <= 1e-6) { escaped = true; break; }         // 到達無窮遠：方向取上一步的切線
       float r = 1.0 / u;
       vec3 radial = er * cphi + ephi * sphi, tang = -er * sphi + ephi * cphi;
@@ -516,21 +544,51 @@ export const BH_FRAG = /* glsl */`
       // 吸積盤：穿越盤面（法線方向符號改變）
       if (uDiskOn > 0.5) {
         float s0 = dot(prevP, uDiskNormal), s1 = dot(p, uDiskNormal);
-        if (s0 * s1 < 0.0) {
+        // 以正負號比較，不用 s0·s1 < 0：某一步剛好落在盤面上（s1 = 0）時乘積為 0，前後兩步都不算穿越，盤面上會出現看穿的小黑點
+        if ((s0 > 0.0) != (s1 > 0.0)) {
+          order++;
           float f = s0 / (s0 - s1);
           vec3 hit = mix(prevP, p, f);
           vec4 ds = diskSample(hit, normalize(p - prevP));
-          col += ds.rgb * ds.a * trans;
+          if (order <= MAX_ORDER) col += ds.rgb * ds.a * trans;   // 更高階的影像只遮光、不發光
           trans *= (1.0 - ds.a);
           if (trans < 0.02) break;
         }
       }
+      if (fell) { captured = true; break; }
       prevP = p;
       if ((r > 80.0 || u < 0.0) && du < 0.0) { escaped = true; break; }   // 已遠離（或 u 穿越 0 = 到達無窮遠）且正在往外走
     }
     // 步數用完仍未逃逸也未被捕獲 = 卡在光子球附近繞圈的光線；之前直接拿當下切線取樣星空，
     // 在陰影邊緣形成一圈隨機星點（「細亮白、點狀斷線」）。這些光線實際上近乎一半落入視界，改視為被捕獲（只保留已累積的盤面光）。
-    if (!captured && escaped && trans > 0.02) col += skyColor(safeNormalize(lastDir)) * trans; // 逃逸方向：軌道切線（見上）
+    skyTrans = (!captured && escaped && trans > 0.02) ? trans : 0.0;
+    return col;
+  }
+  // 光子環（撞擊參數 b ≈ b_c = 3√3/2 rs 的光線會繞黑洞半圈以上）在螢幕上的寬度每多繞半圈就縮成約 1/23，很快小於 1 px。
+  // 每像素只追一條光線時，相鄰像素輪流命中與錯過，陰影內緣出現斷續的白色虛線（負責人 2026-12-31 回報「分割線仍在」；12-25 的 iPhone 截圖也有）。
+  // 兩個處理：(1) 第三階以上的影像（寬度遠小於 1 px，只會變成雜點或一條多餘的細弧）不發光；
+  // (2) 在這一圈沿 b 的螢幕梯度方向追 RING_N 條子光線取平均，讓主光環的邊緣連續。其餘像素仍是一條光線。
+  const float B_CRIT = 2.5980762; const int RING_N = 8;
+  void main() {
+    vec3 ro = uCamPos; float r0 = length(ro);
+    vec3 dir = vDir, ddx = dFdx(vDir), ddy = dFdy(vDir);           // 導數在分支外計算
+    vec3 c0 = cross(ro / max(r0, 1e-6), normalize(dir));
+    float b = r0 * length(c0) / sqrt(max(1.0 - 1.0 / max(r0, 1e-6), 1e-3));
+    vec2 gb = vec2(dFdx(b), dFdy(b)); float px = max(length(gb), 1e-9); // 一個像素對應多少 b
+    vec2 gdir = gb / px;
+    bool ring = uDiskOn > 0.5 && r0 > 1.5 && b > B_CRIT - 1.5 * px && b < B_CRIT + max(0.10, 2.5 * px);
+    int n = ring ? RING_N : 1;
+    vec3 col = vec3(0.0), lastDir = dir; float skyT = 0.0;
+    for (int k = 0; k < RING_N; k++) {
+      if (k >= n) break;
+      float o = ring ? (float(k) + 0.5) / float(RING_N) - 0.5 : 0.0; float st; vec3 ld;
+      col += trace(ro, normalize(dir + (ddx * gdir.x + ddy * gdir.y) * o), st, ld); skyT += st;
+      if (k <= n / 2) lastDir = ld;                                  // 星空方向取最靠近像素中心的那條
+    }
+    col /= float(n); skyT /= float(n);
+    vec2 suv = skyUv(safeNormalize(lastDir));                       // 逃逸方向：軌道切線（見上）
+    vec2 gx = wrapGrad(dFdx(suv)), gy = wrapGrad(dFdy(suv));        // 導數在分支外計算，並修正經度 ±180° 接縫
+    if (skyT > 0.0) col += textureGrad(uSky, suv, gx, gy).rgb * uSkyIntensity * skyT;
     gl_FragColor = vec4(safeColor(col), 1.0);
   }
 `;

@@ -3,7 +3,7 @@
 > 2026-10-27 起網站名稱由「NIC Deep Field」改為 **ARC**；倉庫目錄、鏡像倉庫名與網址暫時不變。
 
 - **正式網址（GitHub Pages）**：https://nicko751031-a11y.github.io/nic-deep-field/ ，由公開鏡像倉庫 [`nic-deep-field`](https://github.com/nicko751031-a11y/nic-deep-field) 自動部署；真實觀測分頁可正常讀取外部來源。
-- **Claude Artifact 版（私人）**：https://claude.ai/artifact/GWngteNEMrX8grDt585hia ；該托管環境封鎖外部影像與 API，真實觀測分頁只提供官方來源連結。
+- **Claude Artifact 版（私人，連結不公開）**：該托管環境封鎖外部影像與 API，真實觀測分頁只提供官方來源連結。
 
 真實比例、第一人稱、可自由飛行的網頁版宇宙探索。打開即用，不需安裝。
 **這是測試版**：所有 3D 畫面皆為模擬；哪些是實際觀測影像、哪些是推算或程序模擬，在畫面中逐一標示。
@@ -99,6 +99,8 @@
 
 - 本機：任何靜態伺服器皆可，例如 `python3 -m http.server 8123`，開啟 `http://127.0.0.1:8123/`。
 - Node：`npm start`（`server.js`，預設 port 3000；設定 `SITE_USER`／`SITE_PASSWORD` 即啟用 Basic 認證，預設公開）。
+- 回歸測試：`node tools/regress.mjs all`（單元、P0、既有功能；Chromium 軟體繪圖，不代表 iPhone 真機）。
+- 發布：私有 main 通過 `ARC 必要驗收` 後，由安全閘門（`tools/release_gate.mjs`）核對來源 SHA、CI、P0 與實機驗收、資料標示、逐檔雜湊，才同步公開鏡像；失敗自動回退。
 - 畫質會依裝置自動選擇（高／中／低），可在設定中更改；低畫質關閉泛光、降低星球細分與黑洞步數。
 
 ## 已知限制
@@ -149,3 +151,6 @@ ARC 預設選曲為「合成低頻音景」（WebAudio 本地合成，不是錄�
 
 來源：NOAA NCEI ETOPO2022（https://www.ncei.noaa.gov/products/etopo-global-relief-model，DOI10.25921/fd45-gt74，CC0-1.0）；NASA Earth Observatory／Reto Stöckli Blue Marble；NASA GIBS／JMA Himawari。JMA使用條件：https://www.jma.go.jp/jma/en/copyright.html 。來源裁切與3D重建由ARC處理，不表示供應者背書；不作導航、氣象預報或警報服務。
 <!-- /terrain-weather-preview -->
+
+### 月面影像升級（2026-12-30 候選）
+NASA SVS [CGI Moon Kit](https://science.nasa.gov/svs/cgi-moon-kit/) 2019 LRO LROC WAC 色彩拼接，4K 原圖轉 WebP，2K 由 4K 降採樣。高畫質桌面 4K；中畫質／手機高畫質 2K；低畫質或載入失敗回退原 1K。極區有低解析反照率補足與色彩處理；不是即時影像或高程。NASA SVS／Ernie Wright、LROC、LOLA；來源及成品 SHA256 見 data/meta.json。

@@ -34,20 +34,48 @@ export class EarthLod {
     this.loader.load(file, (tex) => {
       const earth = this.engine.bodies.get('earth'); if (!earth) { tex.dispose(); return; }
       tex.colorSpace = THREE.SRGBColorSpace; tex.wrapS = THREE.RepeatWrapping; tex.anisotropy = this.engine.maxAniso;
-      const previous = earth.mesh.material.uniforms.uDay.value;
-      earth.mesh.material.uniforms.uDay.value = tex;
-      for (const arr of this.patches.values()) for (const p of arr) p.material.uniforms.uDay.value = tex;
-      // 釋放原 4K 底圖的 GPU 記憶體（約 45 MB）；引擎貼圖表同步指向新底圖（GPT 稽核建議）
-      const basePath = earth.def.textures?.day;
-      if (basePath && this.engine.textures[basePath] === previous) this.engine.textures[basePath] = tex;
-      if (previous && previous !== tex) previous.dispose();
-      this.baseSwapped = true;
-    }, undefined, () => { this.baseSwapped = false; });
+      // 底圖是所有分塊失敗時的最後依靠：上傳靜默失敗（iOS 記憶體不足）會讓整顆地球、或尚未載入分塊的區域變成黑色扇形。
+      // 先驗證再換；無效就保留原本已在畫面上的 4K 底圖
+      const bad = this._verifyTile(tex);
+      if (bad) { tex.dispose(); this.baseSwapped = false; this.baseWhy = bad; this.checkBase(); return; }
+      this._setBase(earth, tex); this.baseSwapped = true;
+    }, undefined, () => { this.baseSwapped = false; this.baseWhy = '載入失敗'; this.checkBase(); });
+  }
+  _setBase(earth, tex) {
+    const previous = earth.mesh.material.uniforms.uDay.value;
+    earth.mesh.material.uniforms.uDay.value = tex;
+    for (const arr of this.patches.values()) for (const p of arr) p.material.uniforms.uDay.value = tex;
+    // 釋放原 4K 底圖的 GPU 記憶體（約 45 MB）；引擎貼圖表同步指向新底圖（GPT 稽核建議）
+    const basePath = earth.def.textures?.day;
+    if (basePath && this.engine.textures[basePath] === previous) this.engine.textures[basePath] = tex;
+    if (previous && previous !== tex) previous.dispose();
+  }
+  // 驗證目前使用中的底圖；無效就逐級縮小（4096 → 2048 → 1024）重新上傳，寧可模糊也不要黑塊
+  checkBase() {
+    const earth = this.engine.bodies.get('earth'); const cur = earth?.mesh.material.uniforms.uDay?.value; if (!cur?.image) return null;
+    const why = this._verifyTile(cur); if (!why) return null;
+    let img = cur.image, t = null;
+    for (let k = 0; k < 2; k++) {
+      const c = document.createElement('canvas'); c.width = Math.max(1, img.width >> 1); c.height = Math.max(1, img.height >> 1);
+      c.getContext('2d').drawImage(img, 0, 0, c.width, c.height); img = c; t?.dispose();
+      t = new THREE.CanvasTexture(c); t.colorSpace = THREE.SRGBColorSpace; t.wrapS = THREE.RepeatWrapping; t.anisotropy = this.engine.maxAniso;
+      if (!this._verifyTile(t)) { this._setBase(earth, t); this.baseScaled = c.width; this.baseWhy = why; return why; }
+    }
+    t?.dispose(); this.baseWhy = `${why}（縮小後仍失敗）`; return this.baseWhy;
+  }
+  // 顯示晶片重置後：GPU 上的貼圖全部作廢，three.js 會在下次繪製時直接重新上傳、不經驗證。改為丟棄所有分塊、預算減半，再走正常的「載入 → 驗證」流程；
+  // 連續重置兩次以上只用到 L1，避免一再耗盡記憶體
+  onContextRestored(times = 1) {
+    this.budgetBytes = Math.max(TILE_BYTES * 3, this.budgetBytes * 0.5); if (times >= 2) this.maxLevel = Math.min(this.maxLevel, 1);
+    for (const [key, t] of this.tiles) if (t.state !== 'loading') { t.tex?.dispose(); this.tiles.delete(key); }
+    this.loadedBytes = 0; this.capLevel = null;
+    for (const arr of this.patches.values()) for (const p of arr) { p.material.uniforms.uHasTile.value = 0; p.material.uniforms.uTile.value = null; }
+    return this.checkBase();
   }
 
   status() {
     const lv = this.manifest?.levels?.[this.level - 1];
-    return { state: this.state, synthetic: !!this.manifest?.synthetic_test, baseSwapped: !!this.baseSwapped, overBudget: this.overBudget || 0, capLevel: this.capLevel ?? null, capEvents: this.capEvents || 0, level: this.level, size: lv ? lv.size[0] : 4096, needed: this.neededNow, loaded: [...this.tiles.values()].filter((t) => t.state === 'ok').length, loading: this.loading, failed: this.failed, retrying: [...this.tiles.values()].filter((t) => t.state === 'failed').length, gaveUp: [...this.tiles.values()].filter((t) => t.state === 'gaveup').length, badUploads: this.badUploads || 0, failReasons: Object.fromEntries([...this.tiles.values()].filter((t) => t.why && t.state !== 'ok').reduce((m, t) => m.set(t.why, (m.get(t.why) || 0) + 1), new Map())), bytesMB: Math.round(this.loadedBytes / 1048576), budgetMB: Math.round(this.budgetBytes / 1048576), maxLevel: this.maxLevel };
+    return { state: this.state, synthetic: !!this.manifest?.synthetic_test, baseSwapped: !!this.baseSwapped, baseScaled: this.baseScaled || 0, baseWhy: this.baseWhy || '', overBudget: this.overBudget || 0, capLevel: this.capLevel ?? null, capEvents: this.capEvents || 0, level: this.level, size: lv ? lv.size[0] : 4096, needed: this.neededNow, loaded: [...this.tiles.values()].filter((t) => t.state === 'ok').length, loading: this.loading, failed: this.failed, retrying: [...this.tiles.values()].filter((t) => t.state === 'failed').length, gaveUp: [...this.tiles.values()].filter((t) => t.state === 'gaveup').length, badUploads: this.badUploads || 0, failReasons: Object.fromEntries([...this.tiles.values()].filter((t) => t.why && t.state !== 'ok').reduce((m, t) => m.set(t.why, (m.get(t.why) || 0) + 1), new Map())), bytesMB: Math.round(this.loadedBytes / 1048576), budgetMB: Math.round(this.budgetBytes / 1048576), maxLevel: this.maxLevel };
   }
 
   // 每幀由 engine._updateSolar 呼叫：earthEntry、相對相機位置、每弧度的裝置像素數
@@ -140,7 +168,7 @@ export class EarthLod {
   _ensurePatches(earth, level) {
     if (this.patches.has(level)) return;
     const lv = this.manifest.levels[level - 1]; const { nx, ny } = lv;
-    const segs = Math.max(8, Math.round(this.engine.segments / nx)) ;
+    const segs = Math.max(8, Math.round((this.engine.fineSegments || this.engine.segments) / nx)); // 與本體網格同密度：大氣殼的遮蔽半徑、切層時的輪廓都一致
     const arr = [];
     for (const f of lv.files) {
       const { x, y } = f;
@@ -202,9 +230,21 @@ export class EarthLod {
         this._probe.mesh = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), this._probe.mat); this._probe.scene.add(this._probe.mesh);
       }
       const p = this._probe; p.mat.map = tex; p.mat.needsUpdate = true;
-      const prevRT = r.getRenderTarget(); const prevAuto = r.autoClear; r.autoClear = true;
-      r.setRenderTarget(p.rt); r.render(p.scene, p.cam); r.readRenderTargetPixels(p.rt, 0, 0, 4, 4, p.buf); r.setRenderTarget(prevRT); r.autoClear = prevAuto;
-      p.mat.map = null;
+      // GPU 取樣／readPixels 若丟例外，必須還原主要畫布的 render target。
+      // 原實作在例外路徑留下 4×4 probe target 與 autoClear，可能造成後續幀黑屏。
+      const prevRT = r.getRenderTarget(); const prevAuto = r.autoClear;
+      try {
+        r.autoClear = true;
+        r.setRenderTarget(p.rt);
+        r.render(p.scene, p.cam);
+        r.readRenderTargetPixels(p.rt, 0, 0, 4, 4, p.buf);
+      } finally {
+        try { r.setRenderTarget(prevRT); }
+        finally {
+          r.autoClear = prevAuto;
+          p.mat.map = null;
+        }
+      }
       let sum = 0; for (let i = 0; i < p.buf.length; i += 4) sum += p.buf[i] + p.buf[i + 1] + p.buf[i + 2];
       if (sum === 0) return '上傳後取樣為全黑';
       return null;

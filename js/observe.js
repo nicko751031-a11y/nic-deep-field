@@ -89,6 +89,8 @@ export class ObservePanel {
   constructor(root, engine, onMarkIss) {
     this.root = root; this.engine = engine; this.onMarkIss = onMarkIss; this.results = {}; this.built = false;
   }
+  // 關閉時把鍵盤焦點交還主頁面：焦點若留在面板內的外部影片 iframe，按鍵事件不會送到本頁，WASD 就沒有反應
+  close() { this.root.classList.remove('open'); document.activeElement?.blur?.(); window.focus(); }
   build() {
     if (this.built) return; this.built = true;
     this.root.innerHTML = `
@@ -112,7 +114,7 @@ export class ObservePanel {
       this.root.querySelector('.obs-head').after(warn);
     }
     this.root.querySelectorAll('.obs-tabs button').forEach((b) => b.addEventListener('click', () => this.showTab(b.dataset.tab)));
-    this.root.querySelector('#obs-close').addEventListener('click', () => this.root.classList.remove('open'));
+    this.root.querySelector('#obs-close').addEventListener('click', () => this.close());
     this.showTab('sun');
   }
   showTab(tab) {

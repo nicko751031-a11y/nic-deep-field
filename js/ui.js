@@ -47,8 +47,10 @@ export class UI {
       for (const [i, e] of items.entries()) {
         const d = document.createElement('div'); d.className = 'r'; d.id = `r-${i}`; d.setAttribute('role', 'option'); d.setAttribute('aria-selected', 'false');
         d.innerHTML = `<span>${escapeHtml(e.zh)}</span><small>${escapeHtml(e.sub)}</small>`;
-        d.addEventListener('mousedown', (ev) => { ev.preventDefault(); onPick(e); this.closeResults(); });
-        d.addEventListener('touchend', (ev) => { ev.preventDefault(); onPick(e); this.closeResults(); });
+        // preventDefault 讓點選期間清單不因失焦先關掉，但焦點也因此留在搜尋欄（之後按 WASD 變成打字、手機鍵盤不收）：選完必須自己放掉焦點
+        const choose = (ev) => { ev.preventDefault(); this.closeResults(); this.q.blur(); onPick(e); };
+        d.addEventListener('mousedown', choose);
+        d.addEventListener('touchend', choose);
         this.results.appendChild(d);
       }
       this.results.classList.add('open'); this.q.setAttribute('aria-expanded', 'true');
@@ -143,6 +145,8 @@ export class UI {
     const row = (label, inner) => `<label><span>${label}</span>${inner}</label>`;
     s.innerHTML = `<h3>設定</h3>
       ${row('畫質', `<select id="s-quality"><option value="high">高</option><option value="medium">中</option><option value="low">低（手機）</option></select>`)}
+      ${row('電影錄製模式（優先流暢度）', `<input type="checkbox" id="s-record" ${opts.recording ? 'checked' : ''}>`)}
+      <div class="sub">錄影前手動開啟：降低內部渲染像素及抗鋸齒負載，保留原畫質的貼圖、光影與泛光設定；畫面邊緣可能略柔或有鋸齒。切換會保留位置與環繞狀態並重新載入。</div>
       ${row('安全模式（畫面閃爍或黑屏時：關閉泛光、後製、對數深度，像素比 1）', `<input type="checkbox" id="s-safe" ${opts.safe ? 'checked' : ''}>`)}
       <div class="sub">安全模式與畫質切換會重新載入，目前位置與時間會保留。仍有問題請開啟 <a href="?diag=1">GPU 診斷模式</a>，按「產生／複製報告」把內容貼給我們。</div>
       ${row('重設所有設定（畫質、安全模式、電影式偏好；會重新載入並回到開場）', `<button type="button" id="s-reset">重設</button>`)}
@@ -175,6 +179,7 @@ export class UI {
     $('s-quality').value = opts.quality;
     // 畫質／安全模式會整頁重載：先讓 main.js 把目前位置存起來（onBeforeReload），重載後還原；並拿掉網址上的 ?quality= 讓新設定真的生效
     $('s-quality').addEventListener('change', (e) => { localStorage.setItem('ndf-quality', e.target.value); opts.onBeforeReload?.(); const u = new URL(location.href); u.searchParams.delete('quality'); location.href = u.toString(); });
+    $('s-record').addEventListener('change', (e) => { opts.onBeforeReload?.(); const u = new URL(location.href); if (e.target.checked) u.searchParams.set('record', '1'); else u.searchParams.delete('record'); location.href = u.toString(); });
     $('s-safe').addEventListener('change', (e) => { opts.onBeforeReload?.(); const u = new URL(location.href); if (e.target.checked) u.searchParams.set('safe', '1'); else u.searchParams.delete('safe'); location.href = u.toString(); });
     $('s-reset').addEventListener('click', () => { if (window.confirm('清除所有已儲存的設定（畫質、安全模式、電影式偏好）並重新載入？')) opts.onResetAll?.(); });
     $('s-report').addEventListener('click', async () => { const out = $('s-report-out'); const b = $('s-report'); b.disabled = true; out.hidden = false; out.value = '產生中…'; try { const r = await opts.onReport?.(); out.value = (r?.copied ? '（已複製到剪貼簿）\n' : '（請長按／全選複製下面內容）\n') + (r?.text || '（無法產生報告）'); } catch (e) { out.value = '產生報告失敗：' + (e?.message || e); } finally { b.disabled = false; } });

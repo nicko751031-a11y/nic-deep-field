@@ -13,15 +13,13 @@ await page.waitForFunction(() => document.getElementById('loading')?.classList.c
 await page.waitForTimeout(1500);
 let fails = 0; const ok = (c, m) => { console.log((c ? 'ok   ' : 'FAIL ') + m); if (!c) fails++; };
 const scan = (label) => page.evaluate((l) => { const e = window.__ndf.engine; e.update(0); const s = e.scanNonFinite(0.5); return { l, ...s }; }, label);
-// 連續 N 幀的最終畫面亮度（由 canvas 截圖的縮圖估算）：找出黑幀
+// 連續 N 幀的最終畫面亮度：在主迴圈繪製後的同一個 rAF 內讀畫布（真正的連續幀；原本用整頁截圖，軟體繪圖的 CI 上每張要數十秒）
 const frames = async (n, label) => {
-  const lumas = [];
-  for (let i = 0; i < n; i++) {
-    const png = await page.screenshot({ clip: { x: 0, y: 0, width: 1024, height: 768 }, type: 'jpeg', quality: 30 });
-    // 用瀏覽器端解碼估算平均亮度（避免在 Node 端引入影像庫）
-    const l = await page.evaluate(async (b64) => new Promise((res) => { const im = new Image(); im.onload = () => { const c = document.createElement('canvas'); c.width = 64; c.height = 48; const x = c.getContext('2d'); x.drawImage(im, 0, 0, 64, 48); const d = x.getImageData(0, 0, 64, 48).data; let s = 0; for (let i = 0; i < d.length; i += 4) s += d[i] * 0.2126 + d[i + 1] * 0.7152 + d[i + 2] * 0.0722; res(s / (64 * 48)); }; im.src = 'data:image/jpeg;base64,' + b64; }), png.toString('base64'));
-    lumas.push(Math.round(l * 10) / 10);
-  }
+  const lumas = await page.evaluate((n) => new Promise((res) => {
+    const src = window.__ndf.engine.canvas, c = document.createElement('canvas'); c.width = 64; c.height = 48; const x = c.getContext('2d', { willReadFrequently: true }), out = [];
+    const tick = () => { x.drawImage(src, 0, 0, 64, 48); const d = x.getImageData(0, 0, 64, 48).data; let s = 0; for (let i = 0; i < d.length; i += 4) s += d[i] * 0.2126 + d[i + 1] * 0.7152 + d[i + 2] * 0.0722; out.push(Math.round(s / (64 * 48) * 10) / 10); if (out.length < n) requestAnimationFrame(tick); else res(out); };
+    requestAnimationFrame(tick);
+  }), n);
   const min = Math.min(...lumas), max = Math.max(...lumas);
   console.log(`${label} 連續 ${n} 幀亮度 min ${min} max ${max}：${lumas.join(' ')}`);
   return { min, max, lumas };

@@ -28,18 +28,21 @@ export function bvToTemp(bv) { return 4600 * (1 / (0.92 * bv + 1.7) + 1 / (0.92 
 
 export class Engine {
   // post=false：安全模式，不經 EffectComposer（無 Bloom／電影後製），直接畫到畫布；maxPixelRatio：像素比上限（安全模式 1）
-  constructor(canvas, { quality = 'high', logDepth = true, post = true, maxPixelRatio, earthLod = true, tilesPath = 'assets/textures/earth_tiles' } = {}) {
+  constructor(canvas, { quality = 'high', logDepth = true, post = true, maxPixelRatio, recording = false, earthLod = true, tilesPath = 'assets/textures/earth_tiles' } = {}) {
     this.canvas = canvas;
     this.quality = quality;
+    this.recording = recording === true;
     this.opts = { earthLod, tilesPath };
     this.postOn = post;
     // 經後處理時場景畫在 composer 的暫存上，畫布本身的 MSAA 不會作用在場景，只浪費記憶體（iPad 容易觸發 context lost），改由 composer 暫存做 MSAA
-    this.renderer = new THREE.WebGLRenderer({ canvas, antialias: !post && quality !== 'low', logarithmicDepthBuffer: logDepth, powerPreference: 'high-performance' });
+    this.renderer = new THREE.WebGLRenderer({ canvas, antialias: !post && quality !== 'low' && !this.recording, logarithmicDepthBuffer: logDepth, powerPreference: 'high-performance' });
     // WebGL context 遺失／恢復：preventDefault 讓瀏覽器可以恢復；每次遺失自動降一級（像素比、Bloom），避免反覆遺失造成黑屏閃爍
     this.contextLost = 0; this.degrade = 0;
     canvas.addEventListener('webglcontextlost', (e) => { e.preventDefault(); this.contextLost++; this.onContextLost?.(this.contextLost); }, false);
-    canvas.addEventListener('webglcontextrestored', () => { this.degrade = Math.min(3, this.degrade + 1); if (this._scanRT) { this._scanRT.dispose(); this._scanRT = null; } this.resize(); this.onContextRestored?.(this.degrade); }, false);
+    canvas.addEventListener('webglcontextrestored', () => { this.degrade = Math.min(3, this.degrade + 1); if (this._scanRT) { this._scanRT.dispose(); this._scanRT = null; } this.resize(); this.earthLod?.onContextRestored(this.degrade); this.onContextRestored?.(this.degrade); }, false);
     this.maxPixelRatio = maxPixelRatio ?? (quality === 'high' ? 2 : 1.25);
+    // 錄影優先：保留原畫質的材質／幾何與 HDR 光影，僅限制畫布像素及多重取樣。
+    if (this.recording) this.maxPixelRatio = Math.min(this.maxPixelRatio, 1);
     // shader 編譯／連結錯誤：保留摘要供診斷模式顯示（仍照常輸出到 console）
     this.shaderErrors = [];
     this.renderer.debug.onShaderError = (gl, program, vs, fs) => {
@@ -70,7 +73,7 @@ export class Engine {
     this.exposureMode = 'auto'; // auto | stars | bodies
     this.starExposure = 1.0;
     this.skyBase = 0.55;        // Tycho 全天圖（含細星點）基礎強度
-    this.milkyBase = 1.6;       // 瀰漫銀河層基礎強度（曝光連動；以朝銀心截圖調到「長曝光照片」等級的可見度）
+    this.milkyBase = 1.15;       // 瀰漫銀河層基礎強度（曝光連動；以朝銀心截圖調到「長曝光照片」等級的可見度）
     this.bodyExposure = 1.0;
     this.showLabels = true;
     this.showOrbits = false;
@@ -90,6 +93,11 @@ export class Engine {
     this._initSky();
     this.bodies = new Map();
     this.unitSphere = new THREE.SphereGeometry(1, this.segments, this.segments / 2);
+    // 有大氣殼的天體（地球、金星）靠近時（距中心 < 2.2 半徑）換較密的網格：低空時地平線才不會看出多邊形，地表網格與大氣殼的解析球面也才貼合。
+    // 256×128＝3.3 萬頂點（仍在 16 位元索引內）；遠看時弦高不到半個像素，維持一般密度，不多花頂點運算
+    this.fineSegments = quality === 'high' ? 256 : 192;
+    this.fineSphere = new THREE.SphereGeometry(1, this.fineSegments, this.fineSegments / 2);
+    this.farSegments = Math.max(this.segments, 96); this.farSphere = this.farSegments === this.segments ? this.unitSphere : new THREE.SphereGeometry(1, this.farSegments, this.farSegments / 2);
     this.glowTex = TX.makeGlowSprite();
     this.sunDirWorld = new V3(1, 0, 0);
     window.addEventListener('resize', () => this.resize());
@@ -101,8 +109,9 @@ export class Engine {
     const size = this.renderer.getSize(new THREE.Vector2());
     // 場景暫存：半浮點（Bloom 需要 HDR）；高畫質用 4× MSAA（WebGL2），中低畫質不用以省記憶體
     const pr = this.renderer.getPixelRatio();
-    const rt = new THREE.WebGLRenderTarget(Math.max(1, size.x * pr), Math.max(1, size.y * pr), { type: THREE.HalfFloatType, samples: this.quality === 'high' ? 4 : 0 });
+    const rt = new THREE.WebGLRenderTarget(Math.max(1, size.x * pr), Math.max(1, size.y * pr), { type: THREE.HalfFloatType, samples: this.quality === 'high' && !this.recording ? 4 : 0 });
     this.composer = new EffectComposer(this.renderer, rt);
+    this.composerPixelRatio = pr;
     this.renderPass = new RenderPass(this.scene, this.camera);
     this.composer.addPass(this.renderPass);
     this.useBloom = this.quality !== 'low';
@@ -126,7 +135,8 @@ export class Engine {
 
   // 像素比：受畫質上限、總像素上限（高 4.6 MP／中 2.6 MP／低 1.6 MP，避免大尺寸 iPad 的暫存超出 GPU 記憶體）與 context lost 降級限制
   pixelRatioFor(w, h) {
-    const cap = (this.quality === 'high' ? 4.6e6 : this.quality === 'medium' ? 2.6e6 : 1.6e6) * Math.pow(0.6, this.degrade);
+    const qualityCap = this.quality === 'high' ? 4.6e6 : this.quality === 'medium' ? 2.6e6 : 1.6e6;
+    const cap = (this.recording ? Math.min(qualityCap, 1.6e6) : qualityCap) * Math.pow(0.6, this.degrade);
     const pr = Math.min(window.devicePixelRatio || 1, this.maxPixelRatio, Math.sqrt(cap / Math.max(1, w * h)));
     return Math.max(0.5, Math.round(pr * 100) / 100);
   }
@@ -136,6 +146,11 @@ export class Engine {
     const pr = this.pixelRatioFor(w, h); if (Math.abs(pr - this.renderer.getPixelRatio()) > 0.001) this.renderer.setPixelRatio(pr);
     if (this.bloom && this.degrade >= 2) this.bloom.enabled = false; // 連續兩次 context lost：關閉 Bloom
     this.renderer.setSize(w, h, false);
+    // EffectComposer 內部保存自己的像素比，不會跟著 renderer 變：錄影節流、context lost 降級、視窗放大後都必須同步，
+    // 否則 HDR 暫存仍是舊的高解析度，省不到記憶體（iPhone 容易再次遺失 context）。
+    if (Math.abs(pr - this.composerPixelRatio) > 0.001) {
+      this.composer.setPixelRatio(pr); this.composerPixelRatio = pr;
+    }
     this.composer.setSize(w, h);
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
@@ -230,6 +245,14 @@ export class Engine {
     const loader = new THREE.TextureLoader(manager);
     const want = new Set();
     for (const b of BODIES) for (const k of ['day', 'night', 'brc', 'normal', 'map', 'radarMap']) if (b.textures[k]) want.add(b.textures[k]);
+    // 只選一級額外月圖；手機高畫質仍採 2K，避免 4K 紋理約 43 MiB（含 mipmap）。
+    this.planetMapChoice = {};
+    const desktopHigh = this.quality === 'high' && !window.matchMedia('(pointer: coarse)').matches && Math.min(window.innerWidth, window.innerHeight) >= 600 && !this.recording;
+    for (const b of BODIES) {
+      const T = b.textures; const max = this.renderer.capabilities.maxTextureSize;
+      const chosen = desktopHigh && max >= 4096 ? T.mapHigh : this.quality !== 'low' && max >= 2048 ? T.mapMedium : null;
+      if (chosen) { this.planetMapChoice[b.key] = chosen; want.add(chosen); }
+    }
     want.add('assets/textures/tycho_skymap_2880.jpg');
     want.add('assets/textures/milkyway_diffuse_2048.jpg');
     const total = want.size; let done = 0;
@@ -287,7 +310,7 @@ export class Engine {
       } else if (T.kind === 'sun') {
         mat = new THREE.ShaderMaterial({ vertexShader: SH.SUN_VERT, fragmentShader: SH.SUN_FRAG, uniforms: { uTime: { value: 0 }, uIntensity: { value: 2.0 } } }); // 過曝的白盤：Bloom 與眩光呈現刺眼感，但日盤邊界仍須可辨識
       } else {
-        let map = T.map ? this.textures[T.map] : null;
+        let map = this.textures[this.planetMapChoice?.[b.key]] || (T.map ? this.textures[T.map] : null);
         if (T.kind === 'venus') map = TX.makeVenusCloudTexture();
         else if (b.key === 'mercury') map = TX.makeMercuryTexture();
         else if (b.key === 'uranus') map = TX.makeUranusTexture();
@@ -302,7 +325,7 @@ export class Engine {
         });
         if (T.kind === 'venus') { this.venusCloudMap = map; this.venusRadarMap = this.textures[T.radarMap] || null; }
       }
-      const mesh = new THREE.Mesh(this.unitSphere, mat);
+      const mesh = new THREE.Mesh(b.atmosphere && b.key !== 'mars' ? this.farSphere : this.unitSphere, mat);
       mesh.scale.set(b.radius, b.radius * (1 - (b.flattening || 0)), b.radius);
       mesh.frustumCulled = false;
       const group = new THREE.Group();
@@ -315,12 +338,14 @@ export class Engine {
       }
       if (b.atmosphere && b.key !== 'mars') {
         const Ra = b.radius + b.atmosphere.height * 1.6;
+        // 遮蔽半徑取網格的內接半徑（三角面對角邊的弦高）：若用標稱半徑，地表網格邊緣與大氣殼之間會露出一圈沒有任何一方負責的黑線
+        const inner = (segs) => b.radius * Math.sqrt(Math.cos(2 * Math.PI / segs)); const Rp = inner(this.farSegments); entry.rpFar = Rp; entry.rpNear = inner(this.fineSegments);
         const amat = new THREE.ShaderMaterial({
           vertexShader: SH.ATMO_VERT, fragmentShader: SH.ATMO_FRAG,
-          uniforms: { uCenter: { value: new V3() }, uRp: { value: b.radius }, uRa: { value: Ra }, uSunDir: { value: new V3(1, 0, 0) }, uColor: { value: new THREE.Color(...b.atmosphere.color) }, uDensity: { value: b.atmosphere.density }, uSunIntensity: { value: 1 } },
-          transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.FrontSide,
+          uniforms: { uCenter: { value: new V3() }, uRp: { value: Rp }, uR: { value: b.radius }, uRa: { value: Ra }, uAxis: { value: new V3(0, 1, 0) }, uStretch: { value: 1 / (1 - (b.flattening || 0)) }, uSunDir: { value: new V3(1, 0, 0) }, uColor: { value: new THREE.Color(...b.atmosphere.color) }, uDensity: { value: b.atmosphere.density }, uSunIntensity: { value: 1 } },
+          transparent: true, blending: THREE.CustomBlending, blendSrc: THREE.OneFactor, blendDst: THREE.OneMinusSrcAlphaFactor, depthWrite: false, side: THREE.FrontSide,
         });
-        const atmo = new THREE.Mesh(this.unitSphere, amat);
+        const atmo = new THREE.Mesh(this.farSphere, amat); atmo.userData.shellRadius = Ra;
         atmo.scale.setScalar(Ra); atmo.frustumCulled = false; atmo.renderOrder = 3;
         group.add(atmo); entry.atmo = atmo;
       }
@@ -557,9 +582,20 @@ export class Engine {
       if (u.uCloudShift) u.uCloudShift.value = (this.simTime / 1000 / 86400) * 0.0025 % 1; // 雲層相對地表緩慢漂移（示意）
       // 近距離細節：只在很近時啟用
       const angR = Math.atan2(b.radius, dist);
-      if (u.uDetail) u.uDetail.value = clamp((angR - 0.6) / 1.0, 0, 1) * 0.35;
+      if (u.uDetail) u.uDetail.value = (b.textures.kind === 'gas' || b.textures.kind === 'venus') ? 0 : clamp((angR - 0.6) / 1.0, 0, 1) * 0.35;
+      // 無大氣殼的天體近景改用既有共用高密度網格，避免多邊形輪廓。
+      if (!e.atmo && this.quality !== 'low' && !this.recording) {
+        const geo = dist < b.radius * 2.2 ? this.fineSphere : this.unitSphere;
+        if (e.mesh.geometry !== geo) e.mesh.geometry = geo;
+      }
       if (e.ring) { const ru = e.ring.material.uniforms; ru.uSunDir.value.copy(sunDir); ru.uCenter.value.copy(rel); ru.uNormal.value.copy(e.axes?.yb || new V3(0, 1, 0)); ru.uSunIntensity.value = this.sunIntensity * this.bodyExposure; }
-      if (e.atmo) { const au = e.atmo.material.uniforms; au.uCenter.value.copy(rel); au.uSunDir.value.copy(sunDir); au.uSunIntensity.value = this.sunIntensity * this.bodyExposure; }
+      if (e.atmo) {
+        const au = e.atmo.material.uniforms; au.uCenter.value.copy(rel); au.uSunDir.value.copy(sunDir); au.uSunIntensity.value = this.sunIntensity * this.bodyExposure * (b.key === 'earth' ? 0.96 : 1); if (e.axes) au.uAxis.value.copy(e.axes.yb); // 0.96：補回邊緣黑線後，大氣最亮的一圈會多進 Bloom，以此維持原本的整體亮度（開場／地球／低空三景差 < 1%）
+        // 低空（進入大氣殼內）：正面全部背對鏡頭被剔除，大氣會在 160 km 處整片消失。改畫背面並關深度測試（地面遮蔽由著色器解析計算）
+        const near = dist < b.radius * 2.2; const geo = near ? this.fineSphere : this.farSphere; if (e.mesh.geometry !== geo) { e.mesh.geometry = geo; e.atmo.geometry = geo; au.uRp.value = near ? e.rpNear : e.rpFar; }
+        const inside = dist < e.atmo.userData.shellRadius * 1.002;
+        e.atmo.material.side = inside ? THREE.BackSide : THREE.FrontSide; e.atmo.material.depthTest = !inside;
+      }
       if (e.glow) {
         const s = clamp(dist * 0.0035, b.radius * 1.3, dist * 0.35);
         e.glow.scale.set(s, s, 1); e.glow.material.opacity = 0.25 * this.bodyExposure; // 本體已過曝，光暈只需輔助（0.85×2.2R 會把日盤糊成一團霧）

@@ -40,7 +40,9 @@ const measure = async (page, name, roi = null) => {
   return m;
 };
 const go = async (page, key) => page.evaluate(async (key) => { const cat = window.__ndf.catalog; const ent = key === 'bh' ? cat.entries.find((x) => x.kind === 'bh') : cat.entries.find((x) => x.kind === 'body' && x.id === key); await window.__ndf.goTo(ent, { instant: true }); }, key);
-const earthDay = (page) => page.evaluate(() => { const e = window.__ndf.engine, c = window.__ndf.controls; c.stop(); const earth = e.bodies.get('earth'); const sun = [-earth.pos[0], -earth.pos[1], -earth.pos[2]]; const Ls = Math.hypot(...sun); const s = sun.map((v) => v / Ls); const up = [0, 1, 0]; const side = [s[0] * 0.85 + up[0] * 0.5, s[1] * 0.85 + up[1] * 0.5, s[2] * 0.85 + up[2] * 0.5]; const l2 = Math.hypot(...side); const d = 6371 * 3.2; e.camPos = [earth.pos[0] + side[0] / l2 * d, earth.pos[1] + side[1] / l2 * d, earth.pos[2] + side[2] / l2 * d]; c.lookAt(new (c.velocity.constructor)(-side[0], -side[1], -side[2])); c.target = 'earth'; });
+// 時刻固定在 2026-12-30 08:00 UTC：盤面中心是海洋還是沙漠會讓中心亮度在 86～119 之間變動（邊緣環帶只變 155～166），
+// 用當下時刻時，「環帶 < 中心 × 1.6」過不過取決於 CI 幾點執行（PR #71 與 #67 內容相同卻一敗一過）
+const earthDay = (page) => page.evaluate(() => { const e = window.__ndf.engine, c = window.__ndf.controls; c.stop(); e.timeRate = 0; e.simTime = Date.parse('2026-12-30T08:00:00Z'); e.update(0); const earth = e.bodies.get('earth'); const sun = [-earth.pos[0], -earth.pos[1], -earth.pos[2]]; const Ls = Math.hypot(...sun); const s = sun.map((v) => v / Ls); const up = [0, 1, 0]; const side = [s[0] * 0.85 + up[0] * 0.5, s[1] * 0.85 + up[1] * 0.5, s[2] * 0.85 + up[2] * 0.5]; const l2 = Math.hypot(...side); const d = 6371 * 3.2; e.camPos = [earth.pos[0] + side[0] / l2 * d, earth.pos[1] + side[1] / l2 * d, earth.pos[2] + side[2] / l2 * d]; c.lookAt(new (c.velocity.constructor)(-side[0], -side[1], -side[2])); c.target = 'earth'; });
 // 黑洞：到達後停止、等躍遷特效（2.5 秒）結束，並回報速度，確保截圖不是飛行拉絲
 const fxPixels = () => { const c = document.getElementById('fx'); const x = c.getContext('2d'); const w = Math.min(c.width, 256), h = Math.min(c.height, 256); const d = x.getImageData(0, 0, w, h).data; let n = 0; for (let i = 3; i < d.length; i += 4) if (d[i] > 8) n++; return n; };
 const bhSettle = async (page) => {
@@ -54,7 +56,7 @@ const bhSettle = async (page) => {
 const page = await browser.newPage({ viewport: { width: 1280, height: 720 } }); hook(page);
 await page.goto(`${base}?quality=high`, { waitUntil: 'load' }); await loaded(page);
 await page.waitForTimeout(7000); await hideUi(page); await settle(page); const opening = await measure(page, 'opening');
-await earthDay(page); await settle(page, 6);
+await earthDay(page); await settle(page, 30);
 // 地球盤面：相機 3.2 R、垂直視角 50° → 盤面半徑約 254 px；中心圓 r<200 與邊緣環帶 240–262 對照
 const earth = await measure(page, 'earth-day', { cx: 640, cy: 360, r: 200, ring: [240, 262] });
 const goShot = async (key, name, roi) => { await go(page, key); await page.waitForTimeout(1500); await hideUi(page); await settle(page, 8); return measure(page, name, roi); };
